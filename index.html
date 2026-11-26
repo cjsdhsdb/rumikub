@@ -34,6 +34,7 @@
     color: #fff;
     width: 100vw;
     height: 100vh;
+    height: 100dvh;
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -69,9 +70,13 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
+    justify-content: safe center;
+    overflow-y: auto;
     padding: 16px;
     z-index: 10;
   }
+  .panel { flex-shrink: 0; }
+  input, select { user-select: text; -webkit-user-select: text; }
   .screen.active { display: flex; }
 
   /* 로비 & 대기실 패널 */
@@ -155,7 +160,7 @@
   .badge { font-size: 11px; padding: 3px 8px; border-radius: 8px; background: rgba(255,202,40,0.2); color: var(--gold); }
 
   /* ==================== 인게임 화면 ==================== */
-  #gameScreen { padding: 0; justify-content: space-between; }
+  #gameScreen { padding: 0; justify-content: space-between; overflow: hidden; }
 
   .top-bar {
     width: 100%;
@@ -245,6 +250,7 @@
   /* 메인 테이블 보드 */
   .board-wrap {
     flex: 1;
+    min-height: 0;
     width: 100%;
     overflow-y: auto;
     padding: 14px 16px;
@@ -256,6 +262,8 @@
 
   .tile-set {
     display: inline-flex;
+    flex-wrap: wrap;
+    max-width: 100%;
     align-items: center;
     gap: 4px;
     padding: 7px 8px;
@@ -332,6 +340,14 @@
     transition: transform 0.14s, box-shadow 0.14s, outline 0.14s;
     flex-shrink: 0;
   }
+  .tile:not(.locked-tile) { touch-action: none; }
+  .tile.dragging { opacity: 0.35; }
+  .drag-ghost {
+    position: fixed; z-index: 1000; pointer-events: none;
+    display: flex; gap: 3px; transform: translate(-50%, -80%);
+  }
+  .drag-ghost .tile { transform: none; }
+  .drop-hover { outline: 3px solid var(--gold); outline-offset: 1px; }
   .tile:hover { transform: translateY(-3px); }
   .tile.selected {
     transform: translateY(-9px) scale(1.06);
@@ -424,7 +440,8 @@
 
   .rack-tiles-wrap {
     width: 100%;
-    max-height: 146px;
+    min-height: 72px;
+    max-height: min(30vh, 200px);
     overflow-y: auto;
     padding: 10px 6px 4px;
     display: flex;
@@ -605,7 +622,9 @@
       <li><strong>조커(☺):</strong> 어떤 타일로든 대체 가능</li>
       <li><strong>최초 등록(30점):</strong> 첫 등록 전에는 내 타일만으로 30점 이상을 한 번에 내려놓아야 합니다.</li>
       <li><strong>테이블 조합:</strong> 등록 이후에는 테이블의 타일을 선택해 쪼개거나 다른 세트에 합칠 수 있습니다.</li>
-      <li><strong>조작법:</strong> 타일을 클릭해 선택한 뒤, <strong>+ 새 세트</strong> 또는 기존 세트의 <strong>+</strong> 버튼을 눌러 이동하세요.</li>
+      <li><strong>끌어놓기:</strong> 타일을 끌어서 빈 테이블(새 세트), 기존 세트(합치기), 받침대(회수)에 놓으세요.</li>
+      <li><strong>클릭 조작:</strong> 타일을 선택(여러 장 가능)한 뒤 빈 테이블이나 세트의 빈 곳 / <strong>+</strong> 를 누르세요.</li>
+      <li>다 내려놓았으면 <strong>✔ 턴 완료</strong>를 눌러야 확정됩니다.</li>
     </ul>
     <button id="closeRulesBtn" class="btn btn-gold" style="width:100%;">닫기</button>
   </div>
@@ -625,11 +644,8 @@
 </div>
 
 <script type="module">
-  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-  import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-  import {
-    getFirestore, doc, setDoc, getDoc, updateDoc, onSnapshot
-  } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+  // Firebase는 필요할 때 불러옵니다. (불러오기에 실패해도 AI 대전은 동작)
+  let doc, setDoc, updateDoc, onSnapshot, runTransaction;
 
   // 기존 UNO 프로젝트의 Firebase 설정 그대로 사용 (컬렉션 이름만 rummikub_rooms로 분리)
   const firebaseConfig = {
@@ -684,8 +700,9 @@
   let db = null;
   let auth = null;
   let isOnline = false;
-  let myUid = localStorage.getItem('rk_local_uid') || ('u_' + Math.random().toString(36).slice(2, 10));
-  localStorage.setItem('rk_local_uid', myUid);
+  let authUid = null;          // 온라인용 ID
+  const LOCAL_UID = 'local_me'; // 오프라인용 ID
+  let myUid = LOCAL_UID;        // 현재 게임에서 사용하는 ID
 
   const modeBadge = document.getElementById('modeBadge');
   const modeText = document.getElementById('modeText');
@@ -696,11 +713,18 @@
       return;
     }
     try {
-      const app = initializeApp(firebaseConfig);
-      auth = getAuth(app);
-      db = getFirestore(app);
-      const cred = await signInAnonymously(auth);
-      myUid = cred.user.uid;
+      const base = "https://www.gstatic.com/firebasejs/10.12.2/";
+      const [appMod, authMod, fsMod] = await Promise.all([
+        import(base + "firebase-app.js"),
+        import(base + "firebase-auth.js"),
+        import(base + "firebase-firestore.js")
+      ]);
+      ({ doc, setDoc, updateDoc, onSnapshot, runTransaction } = fsMod);
+      const app = appMod.initializeApp(firebaseConfig);
+      auth = authMod.getAuth(app);
+      db = fsMod.getFirestore(app);
+      const cred = await authMod.signInAnonymously(auth);
+      authUid = cred.user.uid;
       isOnline = true;
       modeBadge.classList.add('online');
       modeText.textContent = "Firebase 실시간 멀티플레이 연결됨";
@@ -753,6 +777,8 @@
 
     if (normals.length === 0) return { valid: false, points: 0, type: null, ordered: tiles };
 
+    let groupResult = null;
+
     // 1) 그룹 검사 (같은 숫자, 다른 색상, 3~4장)
     if (tiles.length <= 4) {
       const targetNum = normals[0].num;
@@ -763,7 +789,7 @@
           ...normals.sort((a, b) => COLOR_ORDER[a.color] - COLOR_ORDER[b.color]),
           ...jokers
         ];
-        return { valid: true, points: targetNum * tiles.length, type: 'group', ordered };
+        groupResult = { valid: true, points: targetNum * tiles.length, type: 'group', ordered };
       }
     }
 
@@ -802,6 +828,7 @@
                   ordered.push(jokers[jIdx++]);
                 }
               }
+              if (groupResult && groupResult.points >= points) return groupResult;
               return { valid: true, points, type: 'run', ordered };
             }
           }
@@ -809,7 +836,7 @@
       }
     }
 
-    return { valid: false, points: 0, type: null, ordered: tiles };
+    return groupResult || { valid: false, points: 0, type: null, ordered: tiles };
   }
 
   function handPenaltyScore(hand) {
@@ -871,6 +898,11 @@
     return code;
   }
 
+  // Firestore는 배열 안의 배열을 저장할 수 없어서 세트를 { tiles: [...] } 로 감쌉니다.
+  const toDb = (state) => ({ ...state, board: (state.board || []).map(tiles => ({ tiles })) });
+  const fromDb = (data) => ({ ...data, board: (data.board || []).map(set => set.tiles) });
+  const roomRef = (code) => doc(db, 'rummikub_rooms', code);
+
   async function saveState(newState) {
     newState.updatedAt = Date.now();
     if (isOfflineMatch) {
@@ -879,7 +911,16 @@
       renderAll();
       scheduleBotIfNeeded();
     } else if (db && roomCode) {
-      await updateDoc(doc(db, 'rummikub_rooms', roomCode), newState);
+      try {
+        await updateDoc(roomRef(roomCode), toDb(newState));
+      } catch (e) {
+        console.error(e);
+        alert('저장에 실패했습니다: ' + e.message);
+        activeTurnKey = null;
+        syncLocalWorkingState();
+        renderAll();
+        scheduleBotIfNeeded();
+      }
     }
   }
 
@@ -922,6 +963,7 @@
       startOfflineGame(maxPlayers);
       return;
     }
+    myUid = authUid;
     const code = generateRoomCode();
     const initialRoom = {
       roomCode: code,
@@ -940,7 +982,15 @@
       updatedAt: Date.now()
     };
     try {
-      await setDoc(doc(db, 'rummikub_rooms', code), initialRoom);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef(code));
+        if (snap.exists()) {
+          // 끝난 지 오래된 방 코드만 재사용
+          const old = snap.data();
+          if (Date.now() - (old.updatedAt || 0) < 6 * 3600 * 1000) throw new Error('방 코드가 겹쳤습니다. 다시 눌러주세요.');
+        }
+        tx.set(roomRef(code), initialRoom);
+      });
       subscribeToRoom(code);
     } catch (e) {
       alert("방 생성 실패: " + e.message);
@@ -953,19 +1003,28 @@
     const code = document.getElementById('joinCodeInput').value.trim().toUpperCase();
     if (code.length !== 4) { alert("4자리 방 코드를 입력해주세요."); return; }
 
-    const ref = doc(db, 'rummikub_rooms', code);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) { alert("존재하지 않는 방 코드입니다."); return; }
-
-    const data = snap.data();
-    const exists = data.players.some(p => p.id === myUid);
-    if (!exists) {
-      if (data.status !== 'waiting') { alert("이미 게임이 진행 중인 방입니다."); return; }
-      if (data.players.length >= data.maxPlayers) { alert("방 인원이 가득 찼습니다."); return; }
-      data.players.push({ id: myUid, name: getNickname(), hand: [], registered: false, isBot: false });
-      await updateDoc(ref, { players: data.players, updatedAt: Date.now() });
+    myUid = authUid;
+    const name = getNickname();
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef(code));
+        if (!snap.exists()) throw new Error('존재하지 않는 방 코드입니다.');
+        const data = snap.data();
+        const players = data.players;
+        const mine = players.find(p => p.id === myUid);
+        if (mine) {
+          mine.isBot = false; // 나갔다가 다시 들어온 경우 자리 되찾기
+        } else {
+          if (data.status !== 'waiting') throw new Error('이미 게임이 진행 중인 방입니다.');
+          if (players.length >= data.maxPlayers) throw new Error('방 인원이 가득 찼습니다.');
+          players.push({ id: myUid, name, hand: [], registered: false, isBot: false });
+        }
+        tx.update(roomRef(code), { players, updatedAt: Date.now() });
+      });
+      subscribeToRoom(code);
+    } catch (e) {
+      alert('입장 실패: ' + e.message);
     }
-    subscribeToRoom(code);
   });
 
   document.getElementById('offlineAiBtn').addEventListener('click', () => {
@@ -976,6 +1035,8 @@
 
   function startOfflineGame(totalPlayers) {
     isOfflineMatch = true;
+    myUid = LOCAL_UID;
+    activeTurnKey = null;
     roomCode = 'AI';
     const players = [{ id: myUid, name: getNickname(), hand: [], registered: false, isBot: false }];
     const botNames = ['🤖 봇 알파', '🤖 봇 베타', '🤖 봇 감마'];
@@ -1004,10 +1065,12 @@
   function subscribeToRoom(code) {
     isOfflineMatch = false;
     roomCode = code;
+    activeTurnKey = null;
+    lastDrawnTileId = null;
     if (unsubscribeRoom) unsubscribeRoom();
     unsubscribeRoom = onSnapshot(doc(db, 'rummikub_rooms', code), (snap) => {
       if (!snap.exists()) { leaveToLobby(); return; }
-      gameState = snap.data();
+      gameState = fromDb(snap.data());
       syncLocalWorkingState();
       renderAll();
       scheduleBotIfNeeded();
@@ -1030,6 +1093,7 @@
     s.winReason = '';
     s.lastAction = `${s.players[s.currentTurn].name}님의 차례로 루미큐브가 시작되었습니다!`;
     activeTurnKey = null;
+    lastDrawnTileId = null;
     saveState(s);
   }
 
@@ -1059,13 +1123,12 @@
   document.getElementById('leaveWaitingBtn').addEventListener('click', leaveToLobby);
   document.getElementById('exitGameBtn').addEventListener('click', leaveToLobby);
   document.getElementById('backLobbyBtn').addEventListener('click', () => {
-    document.getElementById('winModal').classList.remove('open');
     leaveToLobby();
   });
 
   document.getElementById('rematchBtn').addEventListener('click', () => {
-    document.getElementById('winModal').classList.remove('open');
     if (gameState && (isOfflineMatch || gameState.hostId === myUid)) {
+      document.getElementById('winModal').classList.remove('open');
       dealNewGame(gameState);
     } else {
       alert("방장이 재시작을 누르면 새 게임이 시작됩니다.");
@@ -1085,18 +1148,41 @@
   });
 
   async function leaveToLobby() {
+    if (gameState && gameState.status === 'playing' && !confirm('게임에서 나가시겠습니까?')) return;
     clearTimeout(botTimer);
     if (unsubscribeRoom) { unsubscribeRoom(); unsubscribeRoom = null; }
-    if (!isOfflineMatch && db && roomCode && gameState && gameState.status === 'waiting') {
-      const remaining = gameState.players.filter(p => p.id !== myUid);
-      try { await updateDoc(doc(db, 'rummikub_rooms', roomCode), { players: remaining }); } catch (_) {}
-    }
+    const leavingCode = (!isOfflineMatch && db) ? roomCode : null;
+    const leavingUid = myUid;
+
     roomCode = null;
     gameState = null;
     isOfflineMatch = false;
     activeTurnKey = null;
+    lastDrawnTileId = null;
+    selectedTileIds.clear();
     document.getElementById('winModal').classList.remove('open');
     showScreen('lobbyScreen');
+
+    if (!leavingCode) return;
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(roomRef(leavingCode));
+        if (!snap.exists()) return;
+        const data = snap.data();
+        let players = data.players;
+        if (data.status === 'waiting') {
+          players = players.filter(p => p.id !== leavingUid);
+        } else {
+          players = players.map(p => p.id === leavingUid ? { ...p, isBot: true } : p);
+        }
+        let hostId = data.hostId;
+        if (hostId === leavingUid) {
+          const next = players.find(p => !p.isBot && p.id !== leavingUid);
+          if (next) hostId = next.id;
+        }
+        tx.update(roomRef(leavingCode), { players, hostId, updatedAt: Date.now() });
+      });
+    } catch (e) { console.warn('방 나가기 처리 실패', e); }
   }
 
   // =======================================================================
@@ -1108,103 +1194,181 @@
     return myIdx !== -1 && gameState.currentTurn === myIdx;
   }
 
+  function getMe() {
+    return gameState.players.find(p => p.id === myUid);
+  }
+
+  // 최초 등록 전에는 원래 테이블에 있던 타일/세트를 건드릴 수 없음
+  function isTileLocked(tileId) {
+    return !getMe().registered && turnStartBoardIds.has(tileId);
+  }
+
   function toggleSelectTile(tileId) {
     if (!isMyActiveTurn()) return;
-    const myIdx = gameState.players.findIndex(p => p.id === myUid);
-    const me = gameState.players[myIdx];
-
-    // 최초 등록 전에는 기존 테이블 타일을 선택할 수 없음
-    if (!me.registered && turnStartBoardIds.has(tileId)) {
-      SFX.error();
-      return;
-    }
+    if (isTileLocked(tileId)) { SFX.error(); return; }
     SFX.clack();
     if (selectedTileIds.has(tileId)) selectedTileIds.delete(tileId);
     else selectedTileIds.add(tileId);
     renderGame();
   }
 
-  function extractSelectedTiles() {
+  // 지정한 타일들을 받침대/테이블에서 빼냄
+  function extractTiles(ids) {
     const extracted = [];
-    // 1) 내 받침대에서 추출
-    workingHand = workingHand.filter(t => {
-      if (selectedTileIds.has(t.id)) { extracted.push(t); return false; }
+    const keep = t => {
+      if (ids.has(t.id)) { extracted.push(t); return false; }
       return true;
-    });
-    // 2) 테이블 세트들에서 추출
-    for (let i = 0; i < workingBoard.length; i++) {
-      workingBoard[i] = workingBoard[i].filter(t => {
-        if (selectedTileIds.has(t.id)) { extracted.push(t); return false; }
-        return true;
-      });
-    }
-    // 빈 세트 정리
-    workingBoard = workingBoard.filter(set => set.length > 0);
-    selectedTileIds.clear();
+    };
+    workingHand = workingHand.filter(keep);
+    workingBoard = workingBoard
+      .map(set => {
+        const rest = set.filter(keep);
+        if (rest.length === set.length) return set;
+        const check = validateSet(rest);
+        return check.valid ? check.ordered : rest;
+      })
+      .filter(set => set.length > 0);
     return extracted;
   }
 
-  function moveSelectedToNewSet() {
-    if (!isMyActiveTurn() || selectedTileIds.size === 0) return;
-    const tiles = extractSelectedTiles();
-    if (tiles.length === 0) return;
+  const arrange = (tiles) => {
     const check = validateSet(tiles);
-    workingBoard.push(check.valid ? check.ordered : sortTilesByRun(tiles));
-    SFX.place();
-    renderGame();
-  }
+    return check.valid ? check.ordered : sortTilesByRun(tiles);
+  };
 
-  function moveSelectedToExistingSet(setIdx) {
-    if (!isMyActiveTurn() || selectedTileIds.size === 0) return;
-    const myIdx = gameState.players.findIndex(p => p.id === myUid);
-    const me = gameState.players[myIdx];
+  // targetIdx 가 null 이면 새 세트, 아니면 해당 세트에 합치기
+  function moveTiles(idList, targetIdx = null) {
+    if (!isMyActiveTurn()) return;
+    const ids = new Set(idList.filter(id => !isTileLocked(id)));
+    if (ids.size === 0) return;
 
-    // 최초 등록 전에는 턴 시작 시 존재하던 세트에 합치기 불가
-    const targetSet = workingBoard[setIdx];
-    const isOldSet = targetSet.some(t => turnStartBoardIds.has(t.id));
-    if (!me.registered && isOldSet) {
-      SFX.error();
-      return;
+    let anchorId = null;
+    if (targetIdx !== null) {
+      const target = workingBoard[targetIdx];
+      if (!target) return;
+      if (target.some(t => isTileLocked(t.id))) { SFX.error(); return; }
+      // 대상 세트에 남아 있을 타일 하나를 기억해 두었다가, 빼낸 뒤 다시 찾음
+      const anchor = target.find(t => !ids.has(t.id));
+      if (!anchor) return; // 자기 자신에게 놓은 경우
+      anchorId = anchor.id;
     }
 
-    // 인덱스 변동을 피하기 위해 대상 세트 참조를 저장
-    const tiles = extractSelectedTiles();
+    const tiles = extractTiles(ids);
     if (tiles.length === 0) return;
 
-    const currentIdx = workingBoard.indexOf(targetSet);
-    if (currentIdx === -1) {
-      const check = validateSet(tiles);
-      workingBoard.push(check.valid ? check.ordered : sortTilesByRun(tiles));
+    if (anchorId === null) {
+      workingBoard.push(arrange(tiles));
     } else {
-      const merged = [...workingBoard[currentIdx], ...tiles];
-      const check = validateSet(merged);
-      workingBoard[currentIdx] = check.valid ? check.ordered : merged;
+      const i = workingBoard.findIndex(set => set.some(t => t.id === anchorId));
+      workingBoard[i] = arrange([...workingBoard[i], ...tiles]);
     }
+    selectedTileIds.clear();
     SFX.place();
     renderGame();
   }
 
-  // 선택한 타일(이번 턴에 내 손에서 낸 것만)을 다시 받침대로 복귀
-  document.getElementById('returnHandBtn').addEventListener('click', () => {
-    if (!isMyActiveTurn() || selectedTileIds.size === 0) return;
-    const validToReturn = [...selectedTileIds].filter(id => turnStartHandIds.has(id));
-    if (validToReturn.length === 0) { SFX.error(); return; }
-
-    const returnSet = new Set(validToReturn);
-    const returned = [];
-    for (let i = 0; i < workingBoard.length; i++) {
-      workingBoard[i] = workingBoard[i].filter(t => {
-        if (returnSet.has(t.id)) { returned.push(t); return false; }
-        return true;
-      });
+  // 이번 턴에 낸 타일을 받침대로 회수 / 받침대 안에서 순서 바꾸기
+  function moveToRack(idList, beforeId = null) {
+    if (!isMyActiveTurn()) return;
+    const ids = new Set(idList.filter(id => turnStartHandIds.has(id)));
+    if (ids.size === 0) { SFX.error(); return; }
+    if (ids.has(beforeId)) return;
+    const onlyReorder = [...ids].every(id => workingHand.some(t => t.id === id));
+    const moved = extractTiles(ids);
+    const at = workingHand.findIndex(t => t.id === beforeId);
+    if (at >= 0) {
+      workingHand.splice(at, 0, ...moved);
+    } else {
+      workingHand.push(...moved);
+      if (!onlyReorder) workingHand = rackSortMode === 'run' ? sortTilesByRun(workingHand) : sortTilesByGroup(workingHand);
     }
-    workingBoard = workingBoard.filter(set => set.length > 0);
-    workingHand.push(...returned);
-    workingHand = rackSortMode === 'run' ? sortTilesByRun(workingHand) : sortTilesByGroup(workingHand);
     selectedTileIds.clear();
     SFX.clack();
     renderGame();
+  }
+
+  document.getElementById('returnHandBtn').addEventListener('click', () => {
+    moveToRack([...selectedTileIds]);
   });
+
+  // 빈 테이블을 누르면 새 세트, 세트의 빈 곳을 누르면 합치기
+  document.getElementById('boardWrap').addEventListener('click', (e) => {
+    if (!isMyActiveTurn() || selectedTileIds.size === 0) return;
+    const setEl = e.target.closest('.tile-set');
+    moveTiles([...selectedTileIds], setEl ? Number(setEl.dataset.idx) : null);
+  });
+
+  document.getElementById('myRack').addEventListener('click', () => {
+    if (!isMyActiveTurn()) return;
+    if ([...selectedTileIds].some(id => workingBoard.some(set => set.some(t => t.id === id)))) {
+      moveToRack([...selectedTileIds]);
+    }
+  });
+
+  // ---------- 끌어놓기 (마우스 & 터치) ----------
+  let drag = null;
+  let suppressClickUntil = 0;
+
+  function startPossibleDrag(e, tileId, el) {
+    if (e.button !== 0 || !isMyActiveTurn() || isTileLocked(tileId) || drag) return;
+    drag = { tileId, el, x: e.clientX, y: e.clientY, pointerId: e.pointerId, ghost: null, ids: null };
+  }
+
+  function dropTargetAt(x, y) {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit) return null;
+    return hit.closest('.tile-set') || hit.closest('#myRack') || hit.closest('#boardWrap');
+  }
+
+  function endDrag() {
+    if (drag?.ghost) drag.ghost.remove();
+    document.querySelectorAll('.drop-hover').forEach(n => n.classList.remove('drop-hover'));
+    document.querySelectorAll('.tile.dragging').forEach(n => n.classList.remove('dragging'));
+    drag = null;
+  }
+
+  window.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    if (!drag.ghost) {
+      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 8) return;
+      // 선택된 타일을 끌면 선택한 것 전부 이동
+      drag.ids = selectedTileIds.has(drag.tileId) ? [...selectedTileIds] : [drag.tileId];
+      drag.ghost = document.createElement('div');
+      drag.ghost.className = 'drag-ghost';
+      drag.ids.forEach(id => {
+        const src = document.querySelector(`.tile[data-id="${id}"]`);
+        if (!src) return;
+        const copy = src.cloneNode(true);
+        copy.classList.remove('selected');
+        drag.ghost.appendChild(copy);
+        src.classList.add('dragging');
+      });
+      document.body.appendChild(drag.ghost);
+    }
+    drag.ghost.style.left = e.clientX + 'px';
+    drag.ghost.style.top = e.clientY + 'px';
+    document.querySelectorAll('.drop-hover').forEach(n => n.classList.remove('drop-hover'));
+    dropTargetAt(e.clientX, e.clientY)?.classList.add('drop-hover');
+  });
+
+  window.addEventListener('pointerup', (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    if (!drag.ghost) { drag = null; return; } // 단순 클릭
+    const { ids } = drag;
+    const target = dropTargetAt(e.clientX, e.clientY);
+    const overTile = document.elementFromPoint(e.clientX, e.clientY)?.closest('.tile');
+    endDrag();
+    suppressClickUntil = Date.now() + 100;
+    if (!target) return;
+    if (target.classList.contains('tile-set')) moveTiles(ids, Number(target.dataset.idx));
+    else if (target.id === 'myRack') moveToRack(ids, overTile ? Number(overTile.dataset.id) : null);
+    else moveTiles(ids, null);
+  });
+  window.addEventListener('pointercancel', endDrag);
+  // 끌어놓기 직후 따라오는 click 이벤트 무시
+  window.addEventListener('click', (e) => {
+    if (Date.now() < suppressClickUntil) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
 
   document.getElementById('clearSelBtn').addEventListener('click', () => {
     selectedTileIds.clear();
@@ -1302,6 +1466,8 @@
     const me = s.players[myIdx];
 
     const playedCount = me.hand.length - workingHand.length;
+    lastDrawnTileId = null;
+    selectedTileIds.clear();
     const firstReg = !me.registered;
     me.registered = true;
     me.hand = structuredClone(workingHand);
@@ -1327,7 +1493,7 @@
     saveState(s);
   });
 
-let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
+  let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
 
   // 타일 뽑기 (패스)
   document.getElementById('drawBtn').addEventListener('click', () => {
@@ -1336,39 +1502,25 @@ let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
     const myIdx = s.players.findIndex(p => p.id === myUid);
     const me = s.players[myIdx];
 
+    if (workingHand.length < turnStartHandIds.size &&
+        !confirm('테이블에 내려놓은 타일이 취소되고 받침대로 돌아옵니다. 계속할까요?')) return;
+
+    selectedTileIds.clear();
+    s.currentTurn = (myIdx + 1) % s.players.length;
+    s.turnNumber = (s.turnNumber || 0) + 1;
+
     if (s.pouch.length > 0) {
       const drawnTile = s.pouch.pop();
       me.hand.push(drawnTile);
       lastDrawnTileId = drawnTile.id;
-
-      const colorKo = { red: '빨강', blue: '파랑', orange: '주황', black: '검정' };
-      const tileName = drawnTile.isJoker
-        ? '조커(☺)'
-        : `${colorKo[drawnTile.color]} ${drawnTile.num}`;
-
       s.consecutivePasses = 0;
       s.lastAction = `${me.name}님이 더미에서 타일 1장을 뽑았습니다.`;
-      s.currentTurn = (myIdx + 1) % s.players.length;
-      s.turnNumber = (s.turnNumber || 0) + 1;
-      SFX.draw();
-      saveState(s);
-
-      // 내 화면 상단 알림바에만 내가 뽑은 타일 정보를 즉시 표시
-      document.getElementById('actionBar').textContent = `🎲 방금 뽑은 타일: [ ${tileName} ]`;
-      return;
     } else {
       lastDrawnTileId = null;
       s.consecutivePasses = (s.consecutivePasses || 0) + 1;
       s.lastAction = `더미가 비어 ${me.name}님이 턴을 넘겼습니다.`;
-      if (s.consecutivePasses >= s.players.length) {
-        finishByLowestScore(s);
-        saveState(s);
-        return;
-      }
+      if (s.consecutivePasses >= s.players.length) finishByLowestScore(s);
     }
-
-    s.currentTurn = (myIdx + 1) % s.players.length;
-    s.turnNumber = (s.turnNumber || 0) + 1;
     SFX.draw();
     saveState(s);
   });
@@ -1570,6 +1722,7 @@ let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
     const el = document.createElement('div');
     const colorClass = tile.isJoker ? `joker ${tile.color}` : tile.color;
     el.className = `tile ${colorClass}`;
+    el.dataset.id = tile.id;
     if (selectedTileIds.has(tile.id)) el.classList.add('selected');
     if (options.isTempFromHand) el.classList.add('from-hand-temp');
     if (options.locked) el.classList.add('locked-tile');
@@ -1579,12 +1732,17 @@ let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
       <span class="tile-dot"></span>
     `;
     if (!options.locked) {
+      el.addEventListener('pointerdown', (e) => startPossibleDrag(e, tile.id, el));
       el.addEventListener('click', (e) => {
         e.stopPropagation();
         toggleSelectTile(tile.id);
       });
     }
     return el;
+  }
+
+  function escapeHtml(text) {
+    return String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
   function renderAll() {
@@ -1605,7 +1763,7 @@ let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
     gameState.players.forEach(p => {
       const li = document.createElement('li');
       li.innerHTML = `
-        <span>${p.name} ${p.id === myUid ? '(나)' : ''}</span>
+        <span>${escapeHtml(p.name)} ${p.id === myUid ? '(나)' : ''}</span>
         <span class="badge">${p.id === gameState.hostId ? '방장' : (p.isBot ? 'AI' : '참가자')}</span>
       `;
       ul.appendChild(li);
@@ -1627,7 +1785,11 @@ let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
 
     document.getElementById('gameRoomLabel').textContent = isOfflineMatch ? '🤖 AI 대전' : `방 코드: ${gameState.roomCode}`;
     document.getElementById('pouchCountLabel').textContent = `더미: ${gameState.pouch.length}장`;
-    document.getElementById('actionBar').textContent = gameState.lastAction;
+    const drawn = me.hand.find(t => t.id === lastDrawnTileId);
+    const colorKo = { red: '빨강', blue: '파랑', orange: '주황', black: '검정' };
+    const drawnName = drawn && (drawn.isJoker ? '조커(☺)' : `${colorKo[drawn.color]} ${drawn.num}`);
+    document.getElementById('actionBar').textContent =
+      (drawnName ? `🎲 내가 뽑은 타일: [ ${drawnName} ] · ` : '') + gameState.lastAction;
 
     // 상단 플레이어 칩
     const playersBar = document.getElementById('playersBar');
@@ -1637,7 +1799,7 @@ let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
       chip.className = `p-chip ${gameState.currentTurn === idx ? 'active-turn' : ''}`;
       const count = (idx === myIdx && myTurn) ? workingHand.length : p.hand.length;
       chip.innerHTML = `
-        <span>${p.name}${p.id === myUid ? ' (나)' : ''}</span>
+        <span>${escapeHtml(p.name)}${p.id === myUid ? ' (나)' : ''}</span>
         <span class="p-count">${count}장</span>
         <span class="p-reg ${p.registered ? '' : 'unreg'}">${p.registered ? '등록완료' : '미등록'}</span>
       `;
@@ -1656,6 +1818,7 @@ let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
 
       const setDiv = document.createElement('div');
       setDiv.className = `tile-set ${check.valid ? 'valid' : 'invalid'} ${lockedSet ? 'locked' : ''}`;
+      setDiv.dataset.idx = setIdx;
 
       set.forEach(tile => {
         const isTemp = myTurn && turnStartHandIds.has(tile.id);
@@ -1667,7 +1830,10 @@ let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
         addBtn.className = 'set-add-btn';
         addBtn.textContent = '+';
         addBtn.title = '선택한 타일을 이 세트에 추가';
-        addBtn.addEventListener('click', () => moveSelectedToExistingSet(setIdx));
+        addBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          moveTiles([...selectedTileIds], setIdx);
+        });
         setDiv.appendChild(addBtn);
       }
 
@@ -1680,8 +1846,7 @@ let lastDrawnTileId = null; // 방금 내가 뽑은 타일 ID 기억용
       newZone.className = `new-set-zone ${selectedTileIds.size > 0 ? 'highlight' : ''}`;
       newZone.textContent = selectedTileIds.size > 0
         ? `+ 선택한 ${selectedTileIds.size}장으로 새 세트 만들기`
-        : '+ 타일을 선택 후 클릭해 새 세트 놓기';
-      newZone.addEventListener('click', moveSelectedToNewSet);
+        : '+ 타일을 여기로 끌어다 놓기';
       boardWrap.appendChild(newZone);
     }
 
